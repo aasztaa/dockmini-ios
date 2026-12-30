@@ -1,0 +1,18 @@
+workflows:
+  dockmini-unsigned-ipa:
+    name: DockMini unsigned IPA (Sideloadly)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: "ios/MusicDock.xcodeproj"
+        XCODE_SCHEME: "DockMini"
+    scripts:
+      - name: Build arm64 device app without code signing
+        script: |
+          cd "$CM_BUILD_DIR"
+          bash ios/build-unsigned-ipa.sh
+    artifacts:
+      - ios/build/DockMini-unsigned.ipa
+      - /tmp/xcodebuild_logs/*.log
