@@ -99,7 +99,8 @@ enum Library {
         let input: URL
         if let source { input = source }
         else {
-            let target = try await API.resolve(t,high)
+            let auto = UserDefaults.standard.object(forKey:"autobest") as? Bool ?? true
+            let target = try await API.smartResolve(t,high,auto).0
             var r = URLRequest(url:target)
             r.timeoutInterval = 75
             if target.host == "ccmixter.org" { r.setValue("https://ccmixter.org/",forHTTPHeaderField:"Referer") }
