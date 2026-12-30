@@ -98,6 +98,10 @@ enum API {
     static let jam = "https://www.jamendo.com/api/"
     static let archive = "https://archive.org/"
     nonisolated(unsafe) static var onFallback: ((String) -> Void)?
+    static let referers = ["music.163.com":"https://music.163.com/","search.kuwo.cn":"https://www.kuwo.cn/",
+                           "search.5sing.kugou.com":"http://5sing.kugou.com/","c.y.qq.com":"https://y.qq.com/",
+                           "u.y.qq.com":"https://y.qq.com/","ccmixter.org":"https://ccmixter.org/",
+                           "freemusicarchive.org":"https://freemusicarchive.org/"]
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 12
@@ -125,10 +129,7 @@ enum API {
             r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             r.httpBody = Data(body.utf8)
         }
-        let refs = ["music.163.com":"https://music.163.com/","search.kuwo.cn":"https://www.kuwo.cn/",
-                    "search.5sing.kugou.com":"http://5sing.kugou.com/","c.y.qq.com":"https://y.qq.com/",
-                    "u.y.qq.com":"https://y.qq.com/","ccmixter.org":"https://ccmixter.org/","freemusicarchive.org":"https://freemusicarchive.org/"]
-        if let ref = refs[address.host ?? ""] { r.setValue(ref, forHTTPHeaderField: "Referer") }
+        if let ref = referers[address.host ?? ""] { r.setValue(ref, forHTTPHeaderField: "Referer") }
         if address.host == "mobi.kuwo.cn" { r.setValue("okhttp/3.10.0", forHTTPHeaderField: "User-Agent") }
         #if canImport(CryptoKit)
         if s.hasPrefix(jam) {
@@ -360,7 +361,7 @@ enum API {
         var r = URLRequest(url: u)
         r.httpMethod = "HEAD"
         r.timeoutInterval = 8
-        if let ref = refs[u.host ?? ""] ?? host.flatMap({ refs[$0] }) {
+        if let ref = referers[u.host ?? ""] ?? host.flatMap({ referers[$0] }) {
             r.setValue(ref, forHTTPHeaderField: "Referer")
         }
         if let (_, res) = try? await URLSession.shared.data(for: r),
@@ -414,9 +415,8 @@ enum API {
     /// Resolve the best playable stream for any track, falling back to matched public sources.
     static func smartResolve(_ t: Track, _ high: Bool, _ auto: Bool) async throws -> (URL, Track) {
         let direct = try await resolve(t, high, false)
-        if !auto || await usable(direct, t.link.isEmpty ? nil : URL(string: t.link)?.host) {
-            return (direct, t)
-        }
+        if !auto { return (direct, t) }
+        if await usable(direct, t.link.isEmpty ? nil : URL(string: t.link)?.host) { return (direct, t) }
         if let alt = try await alternative(t, high, auto) { return alt }
         return (direct, t)
     }
