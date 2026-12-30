@@ -84,6 +84,7 @@ enum API {
     static let five = "http://mobileapi.5sing.kugou.com/song/"
     static let jam = "https://www.jamendo.com/api/"
     static let archive = "https://archive.org/"
+    nonisolated(unsafe) static var onFallback: ((String) -> Void)?
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 12
@@ -299,7 +300,7 @@ enum API {
         let parts = t.sid.components(separatedBy: ":")
         return "?songid="+encoded(parts[0])+"&songtype="+encoded(parts.last ?? "yc")
     }
-    static func resolve(_ t: Track, _ high: Bool) async throws -> URL {
+    static func resolve(_ t: Track, _ high: Bool, _ allowFallback: Bool = true) async throws -> URL {
         let id = encoded(t.sid)
         switch t.source {
         case 0:
@@ -309,7 +310,10 @@ enum API {
                    row["freeTrialInfo"] == nil || row["freeTrialInfo"] is NSNull, let target = try? url(row.str("url")) { return target }
                 try Task.checkCancellation()
             }
-            return try url("https://music.163.com/song/media/outer/url?id=\(id).mp3")
+            if let outer = try? url("https://music.163.com/song/media/outer/url?id=\(id).mp3"),
+               await usable(outer) { return outer }
+            if allowFallback { return try await alternative(t, high) }
+            throw URLError(.resourceUnavailable)
         case 1:
             for br in high ? ["2000kflac","320kmp3","128kmp3"] : ["320kmp3","128kmp3"] {
                 let d = try await get("https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type=convert_url_with_sign&br=\(br)&rid=\(id)").obj("data")
@@ -334,6 +338,62 @@ enum API {
                 if !path.isEmpty { return try url(path.hasPrefix("http") ? path : root+path) }
             }
         default: return try url(t.link)
+        }
+        throw URLError(.resourceUnavailable)
+    }
+
+    /// Check whether a NetEase outer URL actually serves audio rather than a 404/trial page.
+    private static func usable(_ u: URL) async -> Bool {
+        var r = URLRequest(url: u)
+        r.httpMethod = "HEAD"
+        r.timeoutInterval = 8
+        r.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        if let (_, res) = try? await URLSession.shared.data(for: r),
+           let h = res as? HTTPURLResponse, (200..<300).contains(h.statusCode),
+           let mime = h.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+           !mime.contains("json") && !mime.contains("html") && !mime.contains("text") {
+            if let len = Int(h.value(forHTTPHeaderField: "Content-Length") ?? ""), len > 0, len < 400_000 {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    /// When a NetEase track is VIP/copyright restricted, find the same song on public sources.
+    private static func alternative(_ t: Track, _ high: Bool) async throws -> URL {
+        let word = t.artist.isEmpty ? t.title : (t.title + " " + t.artist)
+        let found: [Track] = await withTaskGroup(of: [Track]?.self) { group in
+            for src in [1, 9, 2, 3, 6] { group.addTask { try? await search(src, word, high) } }
+            var all = [Track]()
+            for await rows in group { if let rows { all += rows } }
+            return all
+        }
+        func norm(_ s: String) -> String {
+            let trimmed = s.lowercased().components(separatedBy:.whitespacesAndNewlines).joined()
+            return String(String.UnicodeScalarView(trimmed.unicodeScalars.filter {
+                !CharacterSet.punctuationCharacters.contains($0) && !CharacterSet.symbols.contains($0)
+            }))
+        }
+        let wantTitle = norm(t.title), wantArtist = norm(t.artist)
+        let ranked: [(Track, Int)] = found.compactMap { c in
+            let ct = norm(c.title), ca = norm(c.artist)
+            var score = 0
+            if !wantTitle.isEmpty {
+                if ct == wantTitle { score += 7 }
+                else if ct.contains(wantTitle) || wantTitle.contains(ct) { score += 4 }
+                else { return nil }
+            }
+            if !wantArtist.isEmpty && (ca.contains(wantArtist) || wantArtist.contains(ca)) { score += 5 }
+            if t.duration > 0 && c.duration > 0 && abs(c.duration - t.duration) <= 12 { score += 3 }
+            return (c, score)
+        }.sorted { $0.1 > $1.1 }
+        for (candidate, score) in ranked.prefix(8) where score >= 7 {
+            if let target = try? await resolve(candidate, high, false) {
+                onFallback?("网易云该曲受限，已自动切换至\(Track.names[candidate.source])")
+                return target
+            }
+            try Task.checkCancellation()
         }
         throw URLError(.resourceUnavailable)
     }
