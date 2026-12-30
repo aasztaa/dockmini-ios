@@ -67,14 +67,20 @@ private enum Sheet: Identifiable {
 private struct Pill: View {
     let text: String
     var gold = false
+    var tone: Color? = nil
     var body: some View {
         Text(text)
             .font(.caption2.bold())
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(RoundedRectangle(cornerRadius: 6)
-                .fill(gold ? Accent.gold.opacity(0.18) : Color.white.opacity(0.09)))
-            .foregroundColor(gold ? Accent.gold : .white.opacity(0.7))
+                .fill(gold ? Accent.gold.opacity(0.18) : (tone?.opacity(0.18) ?? Color.white.opacity(0.09))))
+            .foregroundColor(gold ? Accent.gold : (tone ?? .white.opacity(0.7)))
     }
+}
+
+private func versionPill(_ t: Track) -> Pill {
+    Pill(text: t.version.label, gold: t.variant == 0,
+         tone: t.variant == 1 ? .cyan : (t.variant == 2 ? .orange : nil))
 }
 
 @MainActor private func playIcon(_ p: Player) -> String {
@@ -240,9 +246,11 @@ private struct NowPage: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("正在播放").font(.caption.bold()).tracking(2).foregroundColor(.white.opacity(0.55))
                         HStack(spacing: 5) {
+                            versionPill(p.current)
                             Pill(text: p.activeSource.isEmpty ? p.current.label : p.activeSource, gold: true)
                             if !p.activeFormat.isEmpty { Pill(text: p.activeFormat) }
                             if p.sleepMinutes > 0 { Pill(text: "定时 \(p.sleepMinutes) 分") }
+                            if p.playbackFailed { Pill(text: "重试", tone: .orange) }
                         }
                     }
                     Spacer()
@@ -321,11 +329,12 @@ private struct NowPage: View {
                         Spacer()
                         icon("backward.end.fill", "上一首", size: 20) { p.step(-1) }
                         Spacer()
-                        Button(action: p.toggle) {
-                            Image(systemName: playIcon(p)).font(.system(size: 22, weight: .bold))
+                        Button(action: { if p.playbackFailed { p.retryCurrent() } else { p.toggle() } }) {
+                            Image(systemName: p.playbackFailed ? "arrow.clockwise" : playIcon(p))
+                                .font(.system(size: 22, weight: .bold))
                                 .foregroundColor(.black).frame(width: 62, height: 62)
                                 .background(Circle().fill(Color.white))
-                        }.accessibilityLabel(playLabel(p))
+                        }.accessibilityLabel(p.playbackFailed ? "重试" : playLabel(p))
                         Spacer()
                         icon("forward.end.fill", "下一首", size: 20) { p.step(1) }
                         Spacer()
@@ -335,6 +344,11 @@ private struct NowPage: View {
                             icon("quote.bubble", "全部歌词", size: 16) { sheet = .lyrics }
                         }
                     }
+                    HStack(spacing: 8) {
+                        Image(systemName: "speaker.fill").font(.caption2).foregroundColor(.white.opacity(0.4))
+                        Slider(value: Binding(get: { p.volume }, set: { p.setVolume($0) }), in: 0...1)
+                        Image(systemName: "speaker.wave.3.fill").font(.caption2).foregroundColor(.white.opacity(0.4))
+                    }.padding(.top, 2)
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
@@ -353,20 +367,26 @@ private struct SearchPage: View {
     @AppStorage("sources") private var sources = 255
     @AppStorage("lossless") private var high = true
     @AppStorage("autobest") private var auto = true
+    @AppStorage("vocalFilter") private var vocalFilter = 0
     @State private var query = ""
     @State private var sourceFilter = -1
     @State private var onlyLossless = false
     @FocusState private var focused: Bool
     private var shown: [Track] {
         p.results.filter { t in
+            (vocalFilter == 3 || t.variant == vocalFilter) &&
             (sourceFilter < 0 || t.source == sourceFilter) &&
             (!onlyLossless || t.format.uppercased().contains("FLAC") || t.format.uppercased().contains("WAV"))
         }
+    }
+    private var counts: [Int] {
+        [0, 1, 2].map { v in p.results.filter { $0.variant == v }.count }
     }
     private func run(_ word: String? = nil) {
         let text = word ?? query
         if let word { query = word }
         sourceFilter = -1
+        vocalFilter = 0
         focused = false
         p.search(text, mask: sources)
     }
@@ -389,6 +409,14 @@ private struct SearchPage: View {
             }
             .padding(.horizontal, 12).frame(height: 46)
             .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.08)))
+            .padding(.horizontal, 16)
+            Picker("版本", selection: $vocalFilter) {
+                Text("原唱 \(counts[0])").tag(0)
+                Text("伴奏 \(counts[1])").tag(1)
+                Text("非原唱 \(counts[2])").tag(2)
+                Text("全部 \(p.results.count)").tag(3)
+            }
+            .pickerStyle(.segmented)
             .padding(.horizontal, 16)
             if p.results.isEmpty && !p.history.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -416,6 +444,9 @@ private struct SearchPage: View {
                 Button(auto ? "自动择优 ✓" : "自动择优") { auto.toggle() }
                     .foregroundColor(auto ? Accent.gold : .white.opacity(0.6))
                 Spacer()
+                if p.pending > 0 {
+                    Button("取消") { p.cancelSearch() }.foregroundColor(Accent.dim)
+                }
                 if !shown.isEmpty {
                     Menu {
                         Button("播放全部") { p.play(shown, 0); p.tab = 0 }
@@ -445,11 +476,31 @@ private struct SearchPage: View {
                 Spacer()
             }.padding(.horizontal, 16)
             ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(shown.indices, id: \.self) { i in
-                        let t = shown[i]
-                        row(t, shown, i)
-                        Divider().background(Accent.line)
+                if shown.isEmpty && !p.results.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 32)).foregroundColor(.white.opacity(0.25))
+                        Text("当前筛选下没有结果").font(.subheadline).foregroundColor(Accent.dim)
+                        Button("查看全部版本") {
+                            vocalFilter = 3; sourceFilter = -1; onlyLossless = false
+                        }.font(.subheadline.bold()).foregroundColor(Accent.gold)
+                    }.frame(maxWidth: .infinity, minHeight: 180)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shown.indices, id: \.self) { i in
+                            let t = shown[i]
+                            row(t, shown, i)
+                            Divider().background(Accent.line)
+                        }
+                        if p.canLoadMore {
+                            Button { p.loadMore() } label: {
+                                HStack(spacing: 6) {
+                                    if p.loadingMore { ProgressView().controlSize(.small) }
+                                    Text(p.loadingMore ? "加载中…" : "加载更多结果")
+                                }.frame(maxWidth: .infinity).padding(.vertical, 14)
+                            }.foregroundColor(Accent.gold)
+                            Divider().background(Accent.line)
+                        }
                     }
                 }
             }.scrollDismissesKeyboard(.interactively)
@@ -478,6 +529,7 @@ private struct SearchPage: View {
                         Text(t.title).font(.subheadline.bold())
                             .foregroundColor(p.current.id == t.id ? Accent.gold : .white)
                         HStack(spacing: 4) {
+                            versionPill(t)
                             Pill(text: t.label, gold: options.count > 1)
                             if !t.format.isEmpty { Pill(text: t.format) }
                             if options.count > 1 { Pill(text: "\(options.count) 源") }
@@ -487,6 +539,12 @@ private struct SearchPage: View {
                     }.lineLimit(1)
                     Spacer()
                 }.contentShape(Rectangle())
+                .contextMenu {
+                    Button("立即播放") { p.play(list, i); p.tab = 0 }
+                    Button("添加到下一首") { p.addNext(t) }
+                    Button(p.isFavorite(t) ? "取消收藏" : "收藏") { p.toggleFavorite(t) }
+                    if options.count > 1 { Button("查看可用音源") { sheet = .alternatives(t) } }
+                }
             }
             icon(p.isFavorite(t) ? "heart.fill" : "heart", "收藏", size: 14) {
                 p.toggleFavorite(t)
@@ -689,27 +747,45 @@ private struct LyricsSheet: View {
         return max(0, low - 1)
     }
     var body: some View {
-        ScrollViewReader { proxy in
-            List(p.verses.indices, id: \.self) { i in
-                let line = p.verses[i]
-                Button { p.seek(Double(line.id) / 1000.0) } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        Text(clock(line.id / 1000)).font(.caption.monospacedDigit())
-                            .foregroundColor(i == current ? Accent.gold : Accent.dim)
-                            .frame(width: 44, alignment: .leading)
-                        Text(line.text).font(.system(size: lyricsSize, weight: i == current ? .semibold : .regular))
-                            .foregroundColor(i == current ? Accent.gold : .white.opacity(0.7))
+        VStack(spacing: 0) {
+            HStack {
+                Text(p.lyricsSource.isEmpty ? "自动匹配歌词" : "歌词来源：\(p.lyricsSource)")
+                    .font(.caption).foregroundColor(Accent.dim)
+                Spacer()
+                Button { p.refreshLyrics() } label: {
+                    Label("重新搜索", systemImage: "arrow.clockwise")
+                }.font(.caption).foregroundColor(Accent.gold)
+            }.padding(.horizontal, 16).padding(.vertical, 8)
+            ScrollViewReader { proxy in
+                List(p.verses.indices, id: \.self) { i in
+                    let line = p.verses[i]
+                    Button { p.seek(Double(line.id) / 1000.0) } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text(clock(line.id / 1000)).font(.caption.monospacedDigit())
+                                .foregroundColor(i == current ? Accent.gold : Accent.dim)
+                                .frame(width: 44, alignment: .leading)
+                            Text(line.text).font(.system(size: lyricsSize, weight: i == current ? .semibold : .regular))
+                                .foregroundColor(i == current ? Accent.gold : .white.opacity(0.7))
+                        }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
+                    .id(i)
+                    .listRowBackground(i == current ? Accent.gold.opacity(0.08) : Color.clear)
                 }
-                .id(i)
-                .listRowBackground(i == current ? Accent.gold.opacity(0.08) : Color.clear)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .overlay {
+                    if p.verses.isEmpty {
+                        VStack(spacing: 10) {
+                            Text("暂无同步歌词").foregroundColor(Accent.dim)
+                            Button("自动搜索歌词") { p.refreshLyrics() }
+                                .font(.subheadline.bold()).foregroundColor(Accent.gold)
+                        }
+                    }
+                }
+                .onAppear { withAnimation { proxy.scrollTo(current, anchor: .center) } }
+                .onChange(of: current) { _ in withAnimation { proxy.scrollTo(current, anchor: .center) } }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .overlay { if p.verses.isEmpty { Text("暂无同步歌词").foregroundColor(Accent.dim) } }
-            .onAppear { withAnimation { proxy.scrollTo(current, anchor: .center) } }
-            .onChange(of: current) { _ in withAnimation { proxy.scrollTo(current, anchor: .center) } }
         }
     }
 }
@@ -745,6 +821,9 @@ private struct QueueSheet: View {
                 Button(editMode?.wrappedValue.isEditing == true ? "完成" : "编辑") {
                     withAnimation { editMode?.wrappedValue = editMode?.wrappedValue.isEditing == true ? .inactive : .active }
                 }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("清空") { p.clearQueue() }.foregroundColor(Accent.gold)
             }
         }
     }
@@ -790,6 +869,12 @@ private struct SettingsSheet: View {
                     Text("歌词字号 \(Int(lyricsSize))")
                     Slider(value: $lyricsSize, in: 12...24, step: 1)
                 }
+                Text("播放时自动跨公开音源匹配同步歌词（含翻译），可在「同步歌词」页手动重新搜索。")
+                    .font(.caption).foregroundColor(Accent.dim)
+            }
+            Section("版本筛选") {
+                Text("搜索默认显示原唱（原歌手），可切换伴奏、非原唱或全部；版本由标题标记与多来源歌手共识识别，跨源自动择优不会将原唱替换为伴奏。")
+                    .font(.caption).foregroundColor(Accent.dim)
             }
             Section("定时关闭") {
                 ForEach([0, 15, 30, 60], id: \.self) { m in
