@@ -177,11 +177,11 @@ private func icon(_ name: String, _ label: String, size: CGFloat = 18,
     .accessibilityLabel(label)
 }
 
-private func playIcon(_ p: Player) -> String {
+@MainActor private func playIcon(_ p: Player) -> String {
     p.loading ? "stop.fill" : p.playing ? "pause.fill" : "play.fill"
 }
 
-private func playLabel(_ p: Player) -> String {
+@MainActor private func playLabel(_ p: Player) -> String {
     p.loading ? "取消加载" : p.playing ? "暂停" : "播放"
 }
 
