@@ -7,8 +7,12 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - name: Build arm64 unsigned IPA
@@ -16,6 +20,6 @@ jobs:
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: DockMini-unsigned-ipa
+          name: DockMini-unsigned-ipa-${{ matrix.runner }}
           path: ios/build/DockMini-unsigned.ipa
           if-no-files-found: error
