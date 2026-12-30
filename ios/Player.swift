@@ -21,6 +21,13 @@ final class Player: ObservableObject {
     @Published var verses = [Verse]()
     @Published var image: UIImage?
     @Published var mode = 0
+    @Published var activeSource = ""
+    @Published var activeFormat = ""
+    @Published var alternates = [String:[Track]]()
+    @Published var favorites: [Track] = []
+    @Published var history: [String] = []
+    @Published var sleepEnd: Date?
+    private var ticker: Timer?
     private let audio = AVPlayer()
     private var requests = [String:Task<Void,Never>]()
     private var searches: Task<Void,Never>?
@@ -33,10 +40,53 @@ final class Player: ObservableObject {
     private var active = 0
     private var imports = [String:(URL,URL?)]()
     private var high: Bool { UserDefaults.standard.object(forKey:"lossless") as? Bool ?? true }
+    private var autoBest: Bool { UserDefaults.standard.object(forKey:"autobest") as? Bool ?? true }
+    private struct Prefs: Codable { var favorites: [Track] = []; var history: [String] = [] }
+    private static let prefsURL = Library.root.appendingPathComponent("prefs.json")
+    private func loadPrefs() {
+        guard let data = try? Data(contentsOf: Self.prefsURL),
+              let p = try? JSONDecoder().decode(Prefs.self, from: data) else { return }
+        favorites = p.favorites; history = p.history
+    }
+    private func savePrefs() {
+        try? Library.fm.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        let p = Prefs(favorites: favorites, history: history)
+        if let data = try? JSONEncoder().encode(p) { try? data.write(to: Self.prefsURL) }
+    }
+    func toggleFavorite(_ t: Track) {
+        if let i = favorites.firstIndex(where: { $0.key == t.key }) { favorites.remove(at:i) }
+        else { favorites.insert(t, at:0) }
+        savePrefs()
+    }
+    func isFavorite(_ t: Track) -> Bool { favorites.contains { $0.key == t.key } }
+    func addHistory(_ word: String) {
+        guard !word.hasPrefix("http") else { return }
+        history.removeAll { $0 == word }
+        history.insert(word, at:0)
+        if history.count > 12 { history = Array(history.prefix(12)) }
+        savePrefs()
+    }
+    func clearHistory() { history = []; savePrefs() }
+    func setSleep(_ minutes: Int) {
+        sleepEnd = minutes > 0 ? Date().addingTimeInterval(Double(minutes)*60) : nil
+    }
+    var sleepMinutes: Int {
+        guard let end = sleepEnd else { return 0 }
+        return max(0, Int(ceil(end.timeIntervalSinceNow / 60)))
+    }
 
     init() {
         API.onFallback = { [weak self] text in
             Task { @MainActor in self?.message = text }
+        }
+        loadPrefs()
+        ticker = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let end = self.sleepEnd else { return }
+                if Date() >= end {
+                    self.sleepEnd = nil; self.pause(); self.message = "定时已到，播放已暂停"
+                }
+            }
         }
         updateArt(current)
         observer = audio.addPeriodicTimeObserver(forInterval:CMTime(seconds:0.4,preferredTimescale:600),queue:.main) { [weak self] time in
@@ -90,7 +140,8 @@ final class Player: ObservableObject {
         let ids = (word.lowercased().hasPrefix("https://") || word.lowercased().hasPrefix("http://")) ? [9] : (0..<9).filter { mask & (1 << $0) != 0 }
         guard !ids.isEmpty else { message = "至少选择一个音源"; return }
         searches?.cancel()
-        results = []; pending = ids.count; errors = 0; tab = 1
+        results = []; alternates = [:]; pending = ids.count; errors = 0; tab = 1
+        addHistory(word)
         let lossless = high
         searches = Task {
             await withTaskGroup(of: [Track]?.self) { group in
@@ -105,6 +156,15 @@ final class Player: ObservableObject {
                     pending -= 1
                     if let id = remaining.next() { group.addTask { try? await API.search(id,word,lossless) } }
                 }
+            }
+            if Task.isCancelled { return }
+            if self.autoBest {
+                var groups = [String:[Track]]()
+                for t in self.results { groups[t.key, default: []].append(t) }
+                self.alternates = groups.filter { $0.value.count > 1 }
+                    .mapValues { $0.sorted { $0.quality > $1.quality } }
+                self.results = groups.values.compactMap { $0.sorted { $0.quality > $1.quality }.first }
+                    .sorted { $0.quality > $1.quality }
             }
         }
     }
@@ -214,9 +274,17 @@ final class Player: ObservableObject {
         resolving = Task {
             do {
                 let location: URL
-                if item.file.isEmpty { location = try await API.resolve(item,lossless) }
-                else { location = Library.file(item) }
+                var served = item
+                if item.file.isEmpty {
+                    do { (location, served) = try await API.smartResolve(item, lossless, autoBest) }
+                    catch {
+                        guard autoBest, let alt = try await API.alternative(item, lossless, true) else { throw error }
+                        (location, served) = alt
+                    }
+                } else { location = Library.file(item) }
                 guard !Task.isCancelled, ticket == generation else { return }
+                activeSource = served.file.isEmpty ? served.label : "本地文件"
+                activeFormat = served.format
                 let media = AVPlayerItem(url:location)
                 let nc = NotificationCenter.default
                 end = nc.addObserver(forName:.AVPlayerItemDidPlayToEndTime,object:media,queue:.main) { [weak self] _ in
@@ -245,6 +313,40 @@ final class Player: ObservableObject {
         guard generation == ticket else { return }
         reset(); message = "该曲可能受版权/VIP 限制，已尝试其他公开音源；也可搜索其他来源或导入本地音频"
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+    func switchSource(_ candidate: Track) {
+        guard let key = alternates[current.key], key.contains(candidate) else { return }
+        var list = queue
+        if queue.indices.contains(index) { list[index] = candidate }
+        play(list, index)
+        tab = 0
+        message = "已切换至\(candidate.label)"
+    }
+    func addNext(_ t: Track) {
+        if queue.isEmpty { queue = [t] }
+        else { queue.insert(t, at: min(index + 1, queue.count)) }
+        message = "已添加到下一首"
+    }
+    func removeQueue(_ i: Int) {
+        guard queue.indices.contains(i), queue.count > 1 else { return }
+        let wasCurrent = i == index
+        queue.remove(at: i)
+        if wasCurrent {
+            index = min(index, queue.count - 1)
+            play(queue, index)
+        } else if i < index { index -= 1 }
+    }
+    func moveQueue(_ from: Int, _ to: Int) {
+        guard queue.indices.contains(from), queue.indices.contains(to), from != to else { return }
+        let item = queue.remove(at: from)
+        queue.insert(item, at: to)
+        if from == index { index = to }
+        else if from < index && to >= index { index -= 1 }
+        else if from > index && to <= index { index += 1 }
+    }
+    func retry(_ item: Track) {
+        jobs.removeAll { $0.id == item.id }
+        enqueue([item])
     }
     func step(_ delta: Int) {
         guard !queue.isEmpty else { return }
