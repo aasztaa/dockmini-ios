@@ -735,7 +735,7 @@ private struct QueueSheet: View {
                 }
                 .listRowBackground(Color.clear)
             }
-            .onMove { p.moveQueue($0, $1) }
+            .onMove { from, to in if let i = from.first { p.moveQueue(i, to) } }
             .onDelete { idx in for i in idx.reversed() { p.removeQueue(i) } }
         }
         .listStyle(.plain)
