@@ -50,6 +50,19 @@ struct Track: Identifiable, Codable, Hashable {
     var file = ""
     var id: String { "\(source)-\(sid)" }
     var label: String { Self.names[source] }
+    var key: String {
+        let clean: (String) -> String = { s in
+            let t = s.lowercased().components(separatedBy:.whitespacesAndNewlines).joined()
+            return String(String.UnicodeScalarView(t.unicodeScalars.filter {
+                !CharacterSet.punctuationCharacters.contains($0) && !CharacterSet.symbols.contains($0)
+            }))
+        }
+        return clean(title) + "|" + clean(artist)
+    }
+    var quality: Int {
+        let base = [0:9, 1:8, 9:7, 2:6, 3:5, 6:5, 7:5, 4:4, 5:3, 8:3][source] ?? 2
+        return base + (format.uppercased().contains("FLAC") || format.uppercased().contains("WAV") ? 2 : 0)
+    }
     static let tide = Track(source: 11, sid: "tide", title: "潮汐来信", artist: "MusicDock", duration: 60,
         link: "https://raw.githubusercontent.com/HRuiCcc/RuiC-MusicDock/8d96ec794bc572bf80e8efccb98e344bb28c8be0/web/tide.mp3", format: "MP3")
 }
@@ -311,8 +324,8 @@ enum API {
                 try Task.checkCancellation()
             }
             if let outer = try? url("https://music.163.com/song/media/outer/url?id=\(id).mp3"),
-               await usable(outer) { return outer }
-            if allowFallback { return try await alternative(t, high) }
+               await usable(outer, "music.163.com") { return outer }
+            if allowFallback, let alt = try? await alternative(t, high) { return alt.0 }
             throw URLError(.resourceUnavailable)
         case 1:
             for br in high ? ["2000kflac","320kmp3","128kmp3"] : ["320kmp3","128kmp3"] {
@@ -342,12 +355,14 @@ enum API {
         throw URLError(.resourceUnavailable)
     }
 
-    /// Check whether a NetEase outer URL actually serves audio rather than a 404/trial page.
-    private static func usable(_ u: URL) async -> Bool {
+    /// Verify that a resolved URL serves real audio rather than a 404, JSON error or short preview.
+    static func usable(_ u: URL, _ host: String? = nil) async -> Bool {
         var r = URLRequest(url: u)
         r.httpMethod = "HEAD"
         r.timeoutInterval = 8
-        r.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        if let ref = refs[u.host ?? ""] ?? host.flatMap({ refs[$0] }) {
+            r.setValue(ref, forHTTPHeaderField: "Referer")
+        }
         if let (_, res) = try? await URLSession.shared.data(for: r),
            let h = res as? HTTPURLResponse, (200..<300).contains(h.statusCode),
            let mime = h.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
@@ -360,24 +375,21 @@ enum API {
         return false
     }
 
-    /// When a NetEase track is VIP/copyright restricted, find the same song on public sources.
-    private static func alternative(_ t: Track, _ high: Bool) async throws -> URL {
+    /// Preferred playable source across public catalogs for the same song.
+    static func alternative(_ t: Track, _ high: Bool, _ auto: Bool = true) async throws -> (URL, Track)? {
         let word = t.artist.isEmpty ? t.title : (t.title + " " + t.artist)
+        let order: [Int] = t.source == 0 ? [1, 9, 2, 3, 6, 7] : [1, 9, 0, 2, 3, 6, 7].filter { $0 != t.source }
         let found: [Track] = await withTaskGroup(of: [Track]?.self) { group in
-            for src in [1, 9, 2, 3, 6] { group.addTask { try? await search(src, word, high) } }
+            for src in order { group.addTask { try? await search(src, word, high) } }
             var all = [Track]()
             for await rows in group { if let rows { all += rows } }
             return all
         }
-        func norm(_ s: String) -> String {
-            let trimmed = s.lowercased().components(separatedBy:.whitespacesAndNewlines).joined()
-            return String(String.UnicodeScalarView(trimmed.unicodeScalars.filter {
-                !CharacterSet.punctuationCharacters.contains($0) && !CharacterSet.symbols.contains($0)
-            }))
-        }
-        let wantTitle = norm(t.title), wantArtist = norm(t.artist)
+        let wantTitle = t.key.components(separatedBy: "|").first ?? ""
+        let wantArtist = t.key.components(separatedBy: "|").last ?? ""
         let ranked: [(Track, Int)] = found.compactMap { c in
-            let ct = norm(c.title), ca = norm(c.artist)
+            let parts = c.key.components(separatedBy: "|")
+            let ct = parts.first ?? "", ca = parts.last ?? ""
             var score = 0
             if !wantTitle.isEmpty {
                 if ct == wantTitle { score += 7 }
@@ -386,16 +398,27 @@ enum API {
             }
             if !wantArtist.isEmpty && (ca.contains(wantArtist) || wantArtist.contains(ca)) { score += 5 }
             if t.duration > 0 && c.duration > 0 && abs(c.duration - t.duration) <= 12 { score += 3 }
+            if auto { score += min(4, c.quality / 2) }
             return (c, score)
         }.sorted { $0.1 > $1.1 }
-        for (candidate, score) in ranked.prefix(8) where score >= 7 {
-            if let target = try? await resolve(candidate, high, false) {
-                onFallback?("网易云该曲受限，已自动切换至\(Track.names[candidate.source])")
-                return target
+        for (candidate, score) in ranked.prefix(10) where score >= 7 {
+            if let target = try? await resolve(candidate, high, false), await usable(target) {
+                onFallback?("「\(t.label)」该曲受限，已自动切换至\(candidate.label)")
+                return (target, candidate)
             }
             try Task.checkCancellation()
         }
-        throw URLError(.resourceUnavailable)
+        return nil
+    }
+
+    /// Resolve the best playable stream for any track, falling back to matched public sources.
+    static func smartResolve(_ t: Track, _ high: Bool, _ auto: Bool) async throws -> (URL, Track) {
+        let direct = try await resolve(t, high, false)
+        if !auto || await usable(direct, t.link.isEmpty ? nil : URL(string: t.link)?.host) {
+            return (direct, t)
+        }
+        if let alt = try await alternative(t, high, auto) { return alt }
+        return (direct, t)
     }
 
     static func lyrics(_ t: Track) async throws -> String {
