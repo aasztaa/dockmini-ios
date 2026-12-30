@@ -51,8 +51,8 @@ enum Library {
         for u in [file(t), file(t,"json"), file(t,"jpg"), file(t,"lrc")] { try? fm.removeItem(at:u) }
     }
     static func lyrics(_ t: Track) async -> String {
-        if !t.file.isEmpty { return (try? String(contentsOf:file(t,"lrc"), encoding:.utf8)) ?? "" }
-        return (try? await API.lyrics(t)) ?? ""
+        if !t.file.isEmpty, let local = (try? String(contentsOf:file(t,"lrc"), encoding:.utf8)), !local.isEmpty { return local }
+        return await API.searchLyrics(t).text
     }
     static let covers: NSCache<NSString,UIImage> = {
         let c = NSCache<NSString,UIImage>()
