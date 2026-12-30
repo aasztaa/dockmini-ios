@@ -10,6 +10,8 @@ final class Player: ObservableObject {
     @Published var jobs = [Job]()
     @Published var pending = 0
     @Published var errors = 0
+    @Published var canLoadMore = false
+    @Published var loadingMore = false
     @Published var message: String?
     @Published var current = Track.tide
     @Published var queue = [Track.tide]
@@ -19,7 +21,10 @@ final class Player: ObservableObject {
     @Published var elapsed = 0.0
     @Published var duration = 60.0
     @Published var verses = [Verse]()
+    @Published var lyricsSource = ""
     @Published var image: UIImage?
+    @Published var volume: Float = 1.0
+    @Published var playbackFailed = false
     @Published var mode = 0
     @Published var activeSource = ""
     @Published var activeFormat = ""
@@ -31,6 +36,9 @@ final class Player: ObservableObject {
     private let audio = AVPlayer()
     private var requests = [String:Task<Void,Never>]()
     private var searches: Task<Void,Never>?
+    private var lastWord = ""
+    private var lastMask = 255
+    private var offset = 0
     private var resolving: Task<Void,Never>?
     private var visuals: Task<Void,Never>?
     private var observer: Any?
@@ -140,9 +148,12 @@ final class Player: ObservableObject {
         let ids = (word.lowercased().hasPrefix("https://") || word.lowercased().hasPrefix("http://")) ? [9] : (0..<9).filter { mask & (1 << $0) != 0 }
         guard !ids.isEmpty else { message = "至少选择一个音源"; return }
         searches?.cancel()
-        results = []; alternates = [:]; pending = ids.count; errors = 0; tab = 1
+        lastWord = word; lastMask = mask; offset = 0
+        results = []; alternates = [:]; pending = ids.count; errors = 0
+        canLoadMore = false; loadingMore = false; tab = 1
         addHistory(word)
         let lossless = high
+        let isLink = word.lowercased().hasPrefix("https://") || word.lowercased().hasPrefix("http://")
         searches = Task {
             await withTaskGroup(of: [Track]?.self) { group in
                 var remaining = ids.makeIterator()
@@ -158,14 +169,48 @@ final class Player: ObservableObject {
                 }
             }
             if Task.isCancelled { return }
-            if self.autoBest {
-                var groups = [String:[Track]]()
-                for t in self.results { groups[t.key, default: []].append(t) }
-                self.alternates = groups.filter { $0.value.count > 1 }
-                    .mapValues { $0.sorted { $0.quality > $1.quality } }
-                self.results = groups.values.compactMap { $0.sorted { $0.quality > $1.quality }.first }
-                    .sorted { $0.quality > $1.quality }
+            finalize(self.results, keyword: word)
+            self.offset = 20
+            self.canLoadMore = !isLink && ids.count > 0
+        }
+    }
+    private func finalize(_ rows: [Track], keyword: String) {
+        let classified = API.classify(rows, keyword: keyword)
+        let prefer: (Track, Track) -> Bool = { a, b in
+            if a.variant != b.variant { return a.variant < b.variant }
+            return a.quality > b.quality
+        }
+        if autoBest {
+            var groups = [String:[Track]]()
+            for t in classified { groups[t.key, default: []].append(t) }
+            alternates = groups.filter { $0.value.count > 1 }.mapValues { $0.sorted(by: prefer) }
+            results = groups.values.compactMap { $0.sorted(by: prefer).first }.sorted(by: prefer)
+        } else {
+            results = classified.sorted(by: prefer)
+        }
+    }
+    func cancelSearch() {
+        searches?.cancel(); searches = nil
+        pending = 0; loadingMore = false
+    }
+    func loadMore() {
+        guard canLoadMore, !loadingMore, !lastWord.isEmpty, pending == 0 else { return }
+        let ids = (0..<9).filter { lastMask & (1 << $0) != 0 }
+        guard !ids.isEmpty else { return }
+        loadingMore = true; pending = ids.count
+        let word = lastWord, off = offset, lossless = high
+        Task {
+            let more = await withTaskGroup(of: [Track]?.self) { group in
+                for id in ids { group.addTask { try? await API.search(id, word, lossless, offset: off) } }
+                var all = [Track]()
+                for await rows in group { if let rows { all += rows } }
+                return all
             }
+            if Task.isCancelled { loadingMore = false; pending = 0; return }
+            finalize(results + more, keyword: word)
+            offset = off + 20
+            canLoadMore = !more.isEmpty
+            loadingMore = false; pending = 0
         }
     }
     func enqueue(_ tracks: [Track]) {
@@ -255,19 +300,36 @@ final class Player: ObservableObject {
     }
     private func updateArt(_ t: Track) {
         visuals?.cancel()
-        image = nil; verses = []
+        image = nil; verses = []; lyricsSource = ""
         visuals = Task {
-            async let words = Library.lyrics(t)
             let cover = await Library.cover(t)
             guard !Task.isCancelled else { return }
             image = cover
-            let lines = await words
-            if !Task.isCancelled { verses = Verse.parse(lines) }
+            publish()
+            if !t.file.isEmpty,
+               let local = (try? String(contentsOf:Library.file(t,"lrc"),encoding:.utf8)), !local.isEmpty {
+                verses = Verse.parse(local)
+                lyricsSource = "本地歌词"
+                return
+            }
+            let result = await API.searchLyrics(t)
+            if !Task.isCancelled {
+                verses = Verse.parse(result.text)
+                lyricsSource = result.source
+            }
         }
     }
+    func refreshLyrics() { updateArt(current) }
+    func setVolume(_ v: Float) { audio.volume = v; volume = v }
+    func clearQueue() {
+        guard queue.count > 1 else { return }
+        queue = [current]; index = 0
+    }
+    func retryCurrent() { play(queue, index) }
     func play(_ list: [Track], _ i: Int) {
         guard list.indices.contains(i) else { return }
         reset()
+        playbackFailed = false
         queue = list; index = i; elapsed = 0; loading = true
         let ticket = generation, item = saved(list[i]) ?? list[i], lossless = high
         current = item; duration = Double(item.duration); updateArt(item)
@@ -311,7 +373,8 @@ final class Player: ObservableObject {
     }
     private func failed(_ ticket: Int) {
         guard generation == ticket else { return }
-        reset(); message = "该曲可能受版权/VIP 限制，已尝试其他公开音源；也可搜索其他来源或导入本地音频"
+        reset(); playbackFailed = true
+        message = "该曲可能受版权/VIP 限制，已尝试其他公开音源；可点重试、切换音源或搜索其他版本"
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
     func switchSource(_ candidate: Track) {
@@ -380,10 +443,14 @@ final class Player: ObservableObject {
         publish()
     }
     private func publish() {
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String:Any] = [
             MPMediaItemPropertyTitle:current.title,MPMediaItemPropertyArtist:current.artist,
             MPMediaItemPropertyPlaybackDuration:duration,MPNowPlayingInfoPropertyElapsedPlaybackTime:elapsed,
             MPNowPlayingInfoPropertyPlaybackRate:playing ? 1.0 : 0.0
         ]
+        if let art = image {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
