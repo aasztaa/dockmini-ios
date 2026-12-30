@@ -35,6 +35,9 @@ final class Player: ObservableObject {
     private var high: Bool { UserDefaults.standard.object(forKey:"lossless") as? Bool ?? true }
 
     init() {
+        API.onFallback = { [weak self] text in
+            Task { @MainActor in self?.message = text }
+        }
         updateArt(current)
         observer = audio.addPeriodicTimeObserver(forInterval:CMTime(seconds:0.4,preferredTimescale:600),queue:.main) { [weak self] time in
             Task { @MainActor in
@@ -154,7 +157,7 @@ final class Player: ObservableObject {
                     library.insert(track,at:0)
                     imports[id] = nil
                 } catch {
-                    note = Task.isCancelled ? "已取消" : (error as? URLError)?.code == .dataLengthExceedsMaximum ? "仅试听片段，已丢弃" : "保存失败，请检查音源和格式"
+                    note = Task.isCancelled ? "已取消" : (error as? URLError)?.code == .dataLengthExceedsMaximum ? "仅试听片段，已丢弃" : "该曲受限或音源不可用，可换其他音源搜索后下载"
                 }
                 if let i = jobs.firstIndex(where: { $0.id == id }) {
                     jobs[i].message = note
@@ -240,7 +243,7 @@ final class Player: ObservableObject {
     }
     private func failed(_ ticket: Int) {
         guard generation == ticket else { return }
-        reset(); message = "暂时无法播放，请检查网络或更换音源"
+        reset(); message = "该曲可能受版权/VIP 限制，已尝试其他公开音源；也可搜索其他来源或导入本地音频"
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
     func step(_ delta: Int) {
